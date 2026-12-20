@@ -3,6 +3,7 @@ import { zodToJsonSchema } from 'zod-to-json-schema';
 import { resolveLlmRole, type LlmRole, type LlmSettings, type StructuredResult } from '@dsim/shared';
 import { parseJsonStrict, JsonParseError } from '../lib/json';
 import { getAdapter } from './provider';
+import { isDailyQuotaError, isRateLimitError, rateLimitRetryMs } from './errors';
 import type { ChatAdapter, ChatMessage, GenerationStats, ResponseFormat, TokenUsage } from './types';
 
 /**
@@ -48,6 +49,8 @@ export interface StructuredCallOptions {
    * it respects the (possibly per-role) configured budget, only lifting it if the
    * user set it lower than a task needs (e.g. the session evaluator). */
   minMaxTokens?: number;
+  /** 撞到流量上限（429）時最多總共等多久再重試（毫秒，預設 70 秒；測試用小值）。 */
+  rateLimitBudgetMs?: number;
   /** Inject an adapter (used by tests). Defaults to one built from settings. */
   adapter?: ChatAdapter;
   signal?: AbortSignal;
@@ -114,6 +117,27 @@ function stripMaxLength(node: unknown): unknown {
   return node;
 }
 
+/** 等一段時間；呼叫端取消（signal）就提早結束，由迴圈開頭的檢查收尾。 */
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const timer = setTimeout(done, ms);
+    function done() {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    }
+    signal?.addEventListener('abort', done, { once: true });
+  });
+}
+
+/** { $ref, definitions: { [name]: schema } } → schema（不是這個形狀就原樣回傳）。 */
+function unwrapNamedSchema(jsonSchema: unknown, name: string): unknown {
+  const defs = (jsonSchema as { definitions?: Record<string, unknown> } | null)?.definitions;
+  const inner = defs?.[name];
+  return inner && typeof inner === 'object' ? inner : jsonSchema;
+}
+
 function buildResponseFormat(
   mode: LlmSettings['structuredMode'],
   schemaName: string,
@@ -155,7 +179,7 @@ function buildModeChain(start: LlmSettings['structuredMode']): LlmSettings['stru
  * `output_config` / schema, so an unsupported grammar downgrades the mode chain
  * (json_schema → json_object → prompt_only) instead of failing outright. */
 function isResponseFormatError(message: string): boolean {
-  return /response[_ ]?format|output[_ ]?config|json[_ ]?schema/i.test(message);
+  return /response[_ ]?format|output[_ ]?config|json[_ ]?schema|\bschema\b/i.test(message);
 }
 
 /**
@@ -207,7 +231,10 @@ export async function callStructuredLlm<S extends z.ZodTypeAny>(
   const schemaText = JSON.stringify(jsonSchema, null, 2);
   // The GRAMMAR (json_schema mode) drops `maxLength` so strings are never hard-cut
   // mid-word; validation against the Zod `.max()` still rejects a true runaway.
-  const grammarJsonSchema = stripMaxLength(jsonSchema);
+  // zod-to-json-schema 給了 name 就會包成 { $ref: '#/definitions/<name>', definitions: {...} }。
+  // 本機伺服器大多吃得下，但 Gemini 的 OpenAI 相容端點會回 400
+  // 「reference to undefined schema at top-level」→ 送出去的那份改成不包一層的純 schema。
+  const grammarJsonSchema = stripMaxLength(unwrapNamedSchema(jsonSchema, schemaName));
 
   // Adaptive structured-output mode: start from the configured mode and
   // downgrade if the server rejects the response_format.
@@ -222,6 +249,10 @@ export async function callStructuredLlm<S extends z.ZodTypeAny>(
   let callIndex = 0; // counts every model call (incl. retries + format downgrades)
 
   const totalAttempts = maxRetries + 1; // 1 initial call + N retries
+  // 撞到流量上限（429）時等一下再試，不佔重試次數；全部加起來最多等這麼久
+  // （免費 API 的上限是「每分鐘幾次」，等超過一分鐘還不行就不是等得到的）。
+  let rateLimitBudgetMs = options.rateLimitBudgetMs ?? 70_000;
+  let rateLimitWaits = 0;
   let attempt = 0;
   while (attempt < totalAttempts) {
     // Stop before each call if the caller aborted (e.g. the bench user hit Cancel) —
@@ -290,6 +321,20 @@ export async function callStructuredLlm<S extends z.ZodTypeAny>(
       // earlier attempt so the repair prompt shows "(none / not valid JSON)" rather
       // than pairing this transport error with an unrelated prior response.
       lastRaw = undefined;
+      // 流量上限：立刻重試只會把額度燒得更快（而且一定再失敗）→ 等一下再試，不算一次重試。
+      // 每日額度用完等也沒用，直接放棄。
+      if (isRateLimitError(message)) {
+        const wait = Math.min(rateLimitRetryMs(message) ?? Math.min(30_000, 5_000 * 2 ** rateLimitWaits), 60_000) + 500;
+        if (isDailyQuotaError(message) || wait > rateLimitBudgetMs) {
+          options.log?.(`[structured:${schemaName}] rate limited; giving up: ${lastError}`);
+          return { ok: false, error: lastError, attempts: attempt + 1, lastRaw, requestedMode, finalMode: modeChain[modeIdx]! };
+        }
+        rateLimitBudgetMs -= wait;
+        rateLimitWaits += 1;
+        options.log?.(`[structured:${schemaName}] rate limited; waiting ${Math.round(wait / 1000)}s before retrying.`);
+        await sleep(wait, options.signal);
+        continue;
+      }
       // Unsupported response_format → downgrade and retry WITHOUT spending a
       // content-retry attempt (the model never got a chance to answer).
       if (isResponseFormatError(message) && formatFallbacks < maxFormatFallbacks) {

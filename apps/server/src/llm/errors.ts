@@ -90,3 +90,30 @@ export async function llmFetch(url: string, init: RequestInit = {}, baseUrl: str
     throw new Error(describeLlmError(timedOut ? (reason ?? err) : err, baseUrl));
   }
 }
+
+/**
+ * 額度／流量上限（HTTP 429）。雲端的免費 API（例如 Google AI Studio）每分鐘只給十幾次請求，
+ * 而一句話要打兩次模型，玩家手快一點就會撞到。
+ */
+export function isRateLimitError(message: string): boolean {
+  return /\b429\b|too many requests|resource[_ ]exhausted|rate[_ -]?limit|exceeded your current quota/i.test(message);
+}
+
+/** 是「每日」額度用完（等一分鐘也沒用）而不是每分鐘的流量上限。 */
+export function isDailyQuotaError(message: string): boolean {
+  return isRateLimitError(message) && /per[_ ]?day|daily/i.test(message);
+}
+
+/** 伺服器有說要等多久就照它的（「retry in 12.3s」「retryDelay: 12s」），沒有就回 null。 */
+export function rateLimitRetryMs(message: string): number | null {
+  const m = /retry (?:in|after)\s*([\d.]+)\s*s|retry[_-]?delay\W+([\d.]+)\s*s/i.exec(message);
+  const seconds = Number.parseFloat(m?.[1] ?? m?.[2] ?? '');
+  return Number.isFinite(seconds) && seconds >= 0 ? Math.ceil(seconds * 1000) : null;
+}
+
+/** 給玩家看的說明（中文）。 */
+export function rateLimitHint(message: string): string {
+  return isDailyQuotaError(message)
+    ? '模型今天的免費額度用完了：明天再玩，或到「設定」換一個模型或 API 金鑰。'
+    : '模型的請求次數暫時到上限了（免費 API 每分鐘有次數限制）：等一分鐘再傳一次。';
+}

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { EXPRESSIONS, type Difficulty, type TurnResult } from '@dsim/shared';
 import { callStructuredLlm } from '../llm/structured';
 import { getAdapter } from '../llm/provider';
+import { isRateLimitError, rateLimitHint } from '../llm/errors';
 import type { ChatMessage as LlmMessage } from '../llm/types';
 import { stripThink } from '../lib/think-filter';
 import { toTw } from '../lib/zh-tw';
@@ -198,6 +199,11 @@ function cleanBubbles(raw: string[], c: Character): string[] {
   return out.slice(0, 6);
 }
 
+/** 模型呼叫失敗 → 給玩家看的錯誤。撞到額度上限時講人話，不要丟一大串英文 JSON。 */
+function llmFailure(what: string, error: string): AppError {
+  return isRateLimitError(error) ? new AppError(429, rateLimitHint(error)) : new AppError(502, `${what}：${error}`);
+}
+
 export function getOrStart(c: Character): Session {
   return loadSession(c.id) ?? startSession(c);
 }
@@ -222,7 +228,7 @@ export async function playTurn(c: Character, rawText: string, log: (m: string) =
     minMaxTokens: 1500,
     log,
   });
-  if (!judged.ok) throw new AppError(502, `模型沒有回應評分：${judged.error}`);
+  if (!judged.ok) throw llmFailure('模型沒有回應評分', judged.error);
 
   // 2. 規則
   const clamped = Math.max(-c.maxDown, Math.min(c.maxUp, judged.data.delta));
@@ -252,7 +258,7 @@ export async function playTurn(c: Character, rawText: string, log: (m: string) =
       log,
     },
   );
-  if (!replied.ok) throw new AppError(502, `模型沒有回應訊息：${replied.error}`);
+  if (!replied.ok) throw llmFailure('模型沒有回應訊息', replied.error);
 
   let bubbles = cleanBubbles(replied.data.messages, c);
   if (outcome === 'accepted') {
@@ -335,7 +341,8 @@ export async function writeReview(c: Character): Promise<Session> {
         : `${c.name}：${m.text}`,
     )
     .join('\n');
-  const res = await getAdapter(settings).chat(
+  const res = await getAdapter(settings)
+    .chat(
     {
       messages: [
         {
@@ -353,7 +360,10 @@ export async function writeReview(c: Character): Promise<Session> {
       maxTokens: Math.max(settings.maxTokens, 1500),
     },
     AbortSignal.timeout(120_000),
-  );
+    )
+    .catch((err: Error) => {
+      throw llmFailure('模型沒有回應講評', err.message);
+    });
   const text = toTw(stripThink(res.content)).trim();
   if (!text) throw new AppError(502, '模型沒有回應講評。');
   // 期間玩家可能已經按了重新挑戰：重讀再寫，避免把講評寫回新的一局

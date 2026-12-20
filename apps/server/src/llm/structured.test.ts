@@ -34,6 +34,95 @@ class FormatPickyAdapter implements ChatAdapter {
   }
 }
 
+/** 前 N 次回 429，之後回正常內容；順便記下送出去的 response_format。 */
+class RateLimitedAdapter implements ChatAdapter {
+  readonly name = 'rate-limited';
+  calls = 0;
+  lastFormat: ChatRequest['responseFormat'];
+  constructor(
+    private failures: number,
+    private readonly error: string,
+    private readonly payload: string,
+  ) {}
+  async chat(req: ChatRequest): Promise<ChatResult> {
+    this.calls += 1;
+    this.lastFormat = req.responseFormat;
+    if (this.failures > 0) {
+      this.failures -= 1;
+      throw new Error(this.error);
+    }
+    return { content: this.payload };
+  }
+  async streamChat(req: ChatRequest, onDelta: (t: string) => void): Promise<ChatResult> {
+    const r = await this.chat(req);
+    onDelta(r.content);
+    return r;
+  }
+  async listModels(): Promise<LlmModelInfo[]> {
+    return [];
+  }
+}
+
+const PER_MINUTE = 'LLM endpoint returned 429 Too Many Requests: Quota exceeded ... requests per minute limit exceeded. Please retry in 0.01s.';
+const PER_DAY = 'LLM endpoint returned 429 Too Many Requests: Quota exceeded ... requests per day limit exceeded.';
+
+describe('流量上限（429）', () => {
+  it('等一下再試，不佔重試次數', async () => {
+    const adapter = new RateLimitedAdapter(2, PER_MINUTE, '{"mood":"ok","score":1}');
+    const r = await callStructuredLlm(Schema, [{ role: 'user', content: 'x' }], {
+      settings: testSettings(),
+      task: 't',
+      maxRetries: 0,
+      adapter,
+    });
+    expect(r.ok).toBe(true);
+    expect(adapter.calls).toBe(3);
+  });
+
+  it('等超過預算就放棄，不連續重打', async () => {
+    const adapter = new RateLimitedAdapter(99, PER_MINUTE, '{}');
+    const r = await callStructuredLlm(Schema, [{ role: 'user', content: 'x' }], {
+      settings: testSettings(),
+      task: 't',
+      maxRetries: 3,
+      rateLimitBudgetMs: 1200,
+      adapter,
+    });
+    expect(r.ok).toBe(false);
+    expect(adapter.calls).toBeLessThanOrEqual(3);
+  });
+
+  it('每日額度用完：不等、只打一次', async () => {
+    const adapter = new RateLimitedAdapter(99, PER_DAY, '{}');
+    const r = await callStructuredLlm(Schema, [{ role: 'user', content: 'x' }], {
+      settings: testSettings(),
+      task: 't',
+      maxRetries: 3,
+      adapter,
+    });
+    expect(r.ok).toBe(false);
+    expect(adapter.calls).toBe(1);
+  });
+});
+
+describe('送出去的 json_schema', () => {
+  it('是不包 $ref／definitions 的純 schema（Gemini 的 OpenAI 相容端點不收包一層的）', async () => {
+    const adapter = new RateLimitedAdapter(0, '', '{"mood":"ok","score":1}');
+    await callStructuredLlm(Schema, [{ role: 'user', content: 'x' }], {
+      settings: testSettings({ structuredMode: 'json_schema' }),
+      task: 't',
+      schemaName: 'Thing',
+      adapter,
+    });
+    const fmt = adapter.lastFormat as { type: string; json_schema: { name: string; schema: Record<string, unknown> } };
+    expect(fmt.type).toBe('json_schema');
+    expect(fmt.json_schema.name).toBe('Thing');
+    expect(fmt.json_schema.schema.type).toBe('object');
+    expect(fmt.json_schema.schema.$ref).toBeUndefined();
+    expect(fmt.json_schema.schema.definitions).toBeUndefined();
+  });
+});
+
 describe('callStructuredLlm', () => {
   it('succeeds after an initial malformed response (retry/repair)', async () => {
     const adapter = new ScriptedAdapter([
